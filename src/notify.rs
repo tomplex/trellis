@@ -40,6 +40,8 @@ struct Payload {
 #[derive(Debug, PartialEq)]
 struct Alert {
     body: String,
+    /// The agent is asking something, not just done. Feeds the row indicator.
+    question: bool,
 }
 
 fn tail_chars(s: &str, n: usize) -> &str {
@@ -116,14 +118,14 @@ fn decide(payload: &Payload, ask_model: impl FnOnce(&str) -> Option<bool>) -> Op
     match payload.hook_event_name.as_str() {
         "Notification" if payload.notification_type != "idle_prompt" => Some(Alert {
             body: if payload.message.is_empty() { "Needs input".to_string() } else { payload.message.clone() },
+            question: true,
         }),
-        // Plain-text questions raise no Notification, so read the reply itself.
+        // A stopped agent is waiting on you either way; the reply only decides the wording.
         "Stop" => {
             let reply = payload.last_assistant_message.trim_end();
             let verdict = if worth_asking(reply) { ask_model(reply) } else { None };
-            verdict
-                .unwrap_or_else(|| reply.ends_with('?'))
-                .then(|| Alert { body: "Asked a question".to_string() })
+            let question = verdict.unwrap_or_else(|| reply.ends_with('?'));
+            Some(Alert { body: if question { "Asked a question" } else { "Finished" }.to_string(), question })
         }
         _ => None,
     }
@@ -201,7 +203,7 @@ pub fn run(conn: &rusqlite::Connection) {
     // Feeds the row indicator, so it's recorded whether or not the ping is on
     // or you're watching the pane.
     if let (true, "Stop", Some(pane)) = (ai, payload.hook_event_name.as_str(), &pane) {
-        agent_pane::write_verdict(pane, &payload.session_id, alert.is_some());
+        agent_pane::write_verdict(pane, &payload.session_id, alert.as_ref().is_some_and(|a| a.question));
     }
 
     let (Some(alert), true, Some(pane)) = (alert, enabled(conn), pane) else { return };
@@ -238,10 +240,15 @@ mod tests {
     }
 
     #[test]
-    fn stop_pings_only_when_the_reply_ends_in_a_question() {
-        assert!(decide(&stop("Does that match what you want?\n"), no_model).is_some());
-        assert!(decide(&stop("All done."), no_model).is_none());
-        assert!(decide(&stop(""), no_model).is_none());
+    fn stop_always_pings_and_the_reply_picks_the_wording() {
+        let asked = decide(&stop("Does that match what you want?\n"), no_model).unwrap();
+        assert!(asked.question);
+        assert_eq!(asked.body, "Asked a question");
+        for reply in ["All done.", ""] {
+            let done = decide(&stop(reply), no_model).unwrap();
+            assert!(!done.question, "{reply:?}");
+            assert_eq!(done.body, "Finished");
+        }
     }
 
     #[test]
@@ -260,24 +267,24 @@ mod tests {
     #[test]
     fn model_verdict_overrides_the_question_mark_check() {
         let offer = stop("Done. Let me know if you want the PR description too.");
-        assert!(decide(&offer, |_| Some(true)).is_some());
+        assert!(decide(&offer, |_| Some(true)).unwrap().question);
         let rhetorical = stop("Why does this matter? Because the cache is shared. All done.");
-        assert!(decide(&rhetorical, |_| Some(false)).is_none());
+        assert!(!decide(&rhetorical, |_| Some(false)).unwrap().question);
         let rhetorical_end = stop("Ready to merge, right?");
-        assert!(decide(&rhetorical_end, |_| Some(false)).is_none());
+        assert!(!decide(&rhetorical_end, |_| Some(false)).unwrap().question);
     }
 
     #[test]
     fn model_failure_falls_back_to_the_question_mark_check() {
-        assert!(decide(&stop("Which one?"), no_model).is_some());
-        assert!(decide(&stop("Let me know if you want more."), no_model).is_none());
+        assert!(decide(&stop("Which one?"), no_model).unwrap().question);
+        assert!(!decide(&stop("Let me know if you want more."), no_model).unwrap().question);
     }
 
     #[test]
     fn model_is_only_asked_about_replies_the_check_cannot_settle() {
         let boom = |_: &str| -> Option<bool> { panic!("model consulted") };
-        assert!(decide(&stop("All done, tests pass."), boom).is_none());
-        assert!(decide(&stop(""), boom).is_none());
+        assert!(!decide(&stop("All done, tests pass."), boom).unwrap().question);
+        assert!(!decide(&stop(""), boom).unwrap().question);
         assert!(decide(&payload("Notification", "permission_prompt"), boom).is_some());
     }
 

@@ -86,7 +86,7 @@ Claude Code needs no extension: panes without a trellis status file fall back to
 
 ## Pings
 
-`trellis notify` is a Claude Code hook that plays a sound and shows a macOS notification naming the session when an agent needs input. Add it for both events in `~/.claude/settings.json`:
+`trellis notify` is a Claude Code hook that plays a sound and shows a macOS notification naming the session when an agent needs input or finishes a turn. Add it for both events in `~/.claude/settings.json`:
 
 ```json
 "hooks": {
@@ -95,7 +95,7 @@ Claude Code needs no extension: panes without a trellis status file fall back to
 }
 ```
 
-`Notification` covers permission and question dialogs; `Stop` catches replies that end in a plain-text question. Sessions you're attached to don't ping. Turn it off with the `notify` setting (`off`) in Settings (`S`).
+`Notification` covers permission and question dialogs; `Stop` fires whenever the agent stops: "Asked a question" if the reply asks something, "Finished" otherwise. Sessions you're attached to don't ping. Turn it off with the `notify` setting (`off`) in Settings (`S`).
 
 Set `notify_ai` to `on` to have Haiku judge replies the `?` check can't settle (a question mid-reply, "let me know if you want X"). It runs `claude -p --model haiku` on your existing login, only for those replies, and sends the end of the reply to Anthropic. The verdict also drives the row marker: it's recorded per pane in `~/.local/share/trellis/verdicts/` and used while that pane is still idle in the same turn, and the screen check applies otherwise. Off by default; if the call fails or takes over 20s it falls back to the `?` check.
 
