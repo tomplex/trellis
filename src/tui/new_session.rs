@@ -1076,7 +1076,12 @@ impl NewSessionScreen {
         } else {
             match self.extra_rows().get(idx - self.filtered_branches.len()) {
                 Some(ExtraRow::Pr(n)) => return self.start_remote_pick(RemotePick::Pr(*n)),
-                // Typed text names a new branch off the default branch.
+                // Typed text names a new branch off the default branch, unless it's a remote
+                // branch the list hasn't loaded yet: that would be created from the default.
+                Some(ExtraRow::NewBranch) if self.branch_job.is_some() => {
+                    self.error = "Still loading remote branches; try again in a moment.".to_string();
+                    return ScreenAction::None;
+                }
                 Some(ExtraRow::NewBranch) => self.selected_branch = Some(self.filter_input.clone()),
                 None => return ScreenAction::None,
             }
@@ -1932,6 +1937,21 @@ mod tests {
         assert_eq!(screen.selected_branch.as_deref(), Some("pr-4242-head"));
         assert!(screen.remote_start().is_some_and(|r| !r.reset));
         assert!(FETCHED.lock().unwrap().contains(&"pr-4242-head".to_string()));
+    }
+
+    #[test]
+    fn a_typed_name_waits_for_the_remote_branch_list_instead_of_creating_a_new_branch() {
+        let (mut screen, mut manager, _tmp) = branch_screen(gh_with_remote_branches());
+        assert!(screen.branch_job.is_some());
+        type_str(&mut screen, &mut manager, "feat/their-work");
+        press_enter(&mut screen, &mut manager);
+        assert_eq!(screen.step, Step::PickBranch);
+        assert!(screen.selected_branch.is_none());
+        assert!(!screen.error.is_empty());
+
+        settle(&mut screen, &mut manager, |s| s.branch_job.is_none());
+        press_enter(&mut screen, &mut manager);
+        assert!(screen.pick_job.is_some(), "the loaded remote branch is fetched as a review");
     }
 
     #[test]
