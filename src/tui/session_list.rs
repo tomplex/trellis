@@ -1,13 +1,14 @@
 // trellis/src/tui/session_list.rs
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
 use md5::{Md5, Digest};
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Wrap};
 
-use crate::claude_pane;
+use crate::agent_pane::{self, PaneStatus};
 use crate::fuzzy::fuzzy_match_multi;
 use crate::manager::Manager;
 use crate::models::{Repo, SessionInfo};
@@ -15,6 +16,7 @@ use crate::switch::SwitchAction;
 use crate::tmux::{self, TmuxWindow};
 use crate::utils::truncate_end;
 
+use super::job::{Job, JobMsg};
 use super::theme;
 use super::{ActionResult, ScreenAction, ScreenBehavior};
 
@@ -105,26 +107,155 @@ fn assign_repo_colors(repo_names: &HashSet<String>) -> HashMap<String, Color> {
 // Auto-rename helper
 // --------------------------------------------------------------------------
 
-fn try_rename_claude_window(session_name: &str, win: &mut TmuxWindow) {
-    let session_id = match claude_pane::get_session_id(&win.pane_pid) {
-        Some(id) => id,
-        None => return,
-    };
-    let msg = match claude_pane::get_first_user_message(&session_id) {
-        Some(m) => m,
-        None => return,
-    };
-    let name = claude_pane::summarize_message(&msg, 4);
+/// Stable identity for a session row — the DB id when managed, the name
+/// otherwise. Shared by row building and the poll, which must agree on it.
+fn session_row_key(session: &SessionInfo) -> String {
+    match session.id {
+        Some(id) => id.to_string(),
+        None => format!("unmanaged:{}", session.name),
+    }
+}
+
+/// Translate expanded *row keys* into the tmux *session names* the poll needs.
+/// These are not the same string — an unmanaged session's row key is
+/// "unmanaged:<name>" — so the poll must go through here or it silently
+/// captures no panes.
+fn expanded_session_names(
+    sessions: &[SessionInfo],
+    expanded_keys: &HashSet<String>,
+) -> HashSet<String> {
+    sessions
+        .iter()
+        .filter(|s| expanded_keys.contains(&session_row_key(s)))
+        .map(|s| s.name.clone())
+        .collect()
+}
+
+/// Agent state rolled up across a session's windows, ordered by urgency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AgentRollup {
+    Idle,
+    Working,
+    NeedsInput,
+}
+
+fn session_agent_rollup(snapshot: &TmuxSnapshot, session_name: &str) -> Option<AgentRollup> {
+    snapshot
+        .windows
+        .get(session_name)?
+        .iter()
+        .filter_map(|win| snapshot.pane_states.get(&format!("{}:{}", session_name, win.index)))
+        .filter_map(|status| match status.state.as_str() {
+            "prompting" => Some(AgentRollup::NeedsInput),
+            "working" => Some(AgentRollup::Working),
+            "idle" => Some(AgentRollup::Idle),
+            _ => None,
+        })
+        .max()
+}
+
+/// Glyph and color for a session row's leading indicator; `None` color is dim.
+/// Agent status wins over the managed/unmanaged markers.
+fn row_marker(live: bool, managed: bool, rollup: Option<AgentRollup>) -> (&'static str, Option<Color>) {
+    match (live, rollup) {
+        (true, Some(AgentRollup::NeedsInput)) => ("!", Some(theme::RED)),
+        (true, Some(AgentRollup::Working)) => ("◆", Some(theme::ORANGE)),
+        (true, Some(AgentRollup::Idle)) => ("●", Some(theme::GREEN)),
+        _ if !managed => ("◇", None),
+        (true, None) => ("○", None),
+        (false, _) => (" ", None),
+    }
+}
+
+fn marker_segment(marker: (&'static str, Option<Color>)) -> StyledSegment {
+    match marker {
+        (glyph, Some(color)) => StyledSegment::new(glyph, Style::default().fg(color)),
+        (glyph, None) => StyledSegment::dim(glyph),
+    }
+}
+
+/// One-line key for the row indicators, built from `row_marker` so the two
+/// can't drift.
+fn status_legend() -> Paragraph<'static> {
+    let entries = [
+        (row_marker(true, true, Some(AgentRollup::NeedsInput)), "needs input"),
+        (row_marker(true, true, Some(AgentRollup::Working)), "working"),
+        (row_marker(true, true, Some(AgentRollup::Idle)), "idle"),
+        (row_marker(true, true, None), "no agent"),
+        (row_marker(true, false, None), "unmanaged"),
+    ];
+    let mut spans = vec![Span::raw(" ")];
+    for (i, ((glyph, color), label)) in entries.into_iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw("  "));
+        }
+        let style = color.map(|c| Style::default().fg(c)).unwrap_or_else(theme::style_dim);
+        spans.push(Span::styled(glyph, style));
+        spans.push(Span::styled(format!(" {}", label), Style::default().fg(theme::TEXT_DIM)));
+    }
+    Paragraph::new(Line::from(spans))
+}
+
+/// Every tmux call the session list needs, in one place so it can run off the
+/// event loop. Status is read for every live session because collapsed rows
+/// show a rolled-up indicator. The agent-window auto-rename (which shells out to
+/// `tmux rename-window`) is limited to `expanded_names`, the sessions whose
+/// windows are on screen.
+fn gather_snapshot(expanded_names: &HashSet<String>) -> TmuxSnapshot {
+    let live = tmux::list_sessions();
+    let mut windows = tmux::list_all_windows();
+    let mut pane_states = HashMap::new();
+
+    for session in &live {
+        let Some(wins) = windows.get_mut(&session.name) else { continue };
+        for win in wins.iter_mut() {
+            let Some(status) = agent_pane::read_status(&win.pane_id) else { continue };
+            if expanded_names.contains(&session.name) && window_name_is_default(win) {
+                try_rename_agent_window(&session.name, win, &status);
+            }
+            pane_states.insert(format!("{}:{}", session.name, win.index), status);
+        }
+    }
+
+    TmuxSnapshot { live, windows, pane_states }
+}
+
+/// A window still carries the name trellis gave it (or tmux's automatic
+/// command name) — i.e. nobody has renamed it to something meaningful yet.
+fn window_name_is_default(win: &TmuxWindow) -> bool {
+    win.name == crate::manager::AGENT_WINDOW || win.name == win.command
+}
+
+fn try_rename_agent_window(session_name: &str, win: &mut TmuxWindow, status: &PaneStatus) {
+    let Some(title) = status.title.as_deref() else { return };
+    let name = agent_pane::summarize_message(title, 4);
+    if name.is_empty() {
+        return;
+    }
     if tmux::rename_window(session_name, win.index, &name).is_ok() {
         win.name = name;
     }
 }
 
-/// Claude Code's pane_current_command reports as a version number (e.g. "0.1.42").
-/// We use this heuristic to detect Claude panes.
-fn looks_like_claude_command(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('.').collect();
-    parts.len() >= 3 && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit()))
+/// Open a new window in `session_name`, rooted at its active pane's cwd, and
+/// start the configured agent there with `args` appended.
+fn open_agent_window(
+    manager: &Manager,
+    session_name: &str,
+    window_name: &str,
+    args: &[&str],
+) -> Result<(), tmux::TmuxError> {
+    let cwd = tmux::session_active_pane_path(session_name);
+    // Target by window id: it stays unambiguous when another window in the
+    // session shares the name.
+    let window_id = tmux::new_window(session_name, window_name, cwd.as_deref())?;
+    let mut cmd = manager.agent_for_name(session_name);
+    for arg in args {
+        cmd.push(' ');
+        cmd.push_str(arg);
+    }
+    tmux::send_keys(&window_id, &[&cmd, "Enter"]);
+    Ok(())
 }
 
 /// If `session_name` is the calling client's currently attached session, switch
@@ -161,10 +292,42 @@ enum InlineMode {
     /// (typically the confirm prompt) doesn't appear frozen during the call.
     Working { action: ConfirmAction },
     Rename { input: String, cursor: usize, is_session: bool, session_id: Option<i64>, session_name: String, window_index: Option<i64> },
-    Review { input: String, cursor: usize, repo_index: usize, repos: Vec<Repo> },
     NewTab { input: String, cursor: usize, session_id: Option<i64>, session_name: String, plain: bool },
     ActionMenu { items: Vec<(String, String)>, cursor: usize },
 }
+
+/// Everything the session list needs from tmux. Gathered on a worker thread —
+/// it costs two process spawns plus one status-file read per expanded window,
+/// which used to run on the event loop for every keystroke.
+#[derive(Default)]
+struct TmuxSnapshot {
+    live: Vec<tmux::TmuxSession>,
+    windows: HashMap<String, Vec<TmuxWindow>>,
+    /// "<session>:<window index>" -> agent status, for windows running one.
+    pane_states: HashMap<String, PaneStatus>,
+}
+
+/// How often the snapshot is refreshed while the screen is idle.
+const FOOTER_BINDINGS: [(&str, &str); 16] = [
+    ("q", "Quit"),
+    ("/", "Filter"),
+    ("enter", "Switch"),
+    ("h/l", "Collapse/Expand"),
+    ("n", "New"),
+    ("t", "Tab"),
+    ("T", "Plain tab"),
+    ("r", "Rename"),
+    ("R", "Review"),
+    ("d", "Delete"),
+    ("H", "History"),
+    (".", "Actions"),
+    ("c", "Cleanup"),
+    ("A", "Adopt"),
+    ("S", "Settings"),
+    ("?", "Help"),
+];
+
+const POLL_INTERVAL: Duration = Duration::from_millis(1000);
 
 pub struct SessionListScreen {
     sessions: Vec<SessionInfo>,
@@ -177,6 +340,9 @@ pub struct SessionListScreen {
     table_state: TableState,
     inline_mode: InlineMode,
     status_message: Option<String>,
+    snapshot: TmuxSnapshot,
+    poll_job: Option<Job<TmuxSnapshot>>,
+    last_poll: Instant,
 }
 
 impl SessionListScreen {
@@ -192,9 +358,50 @@ impl SessionListScreen {
             table_state: TableState::default(),
             inline_mode: InlineMode::None,
             status_message: None,
+            // First paint gathers inline so the list is never briefly empty;
+            // every refresh after this one comes from the poll job.
+            snapshot: gather_snapshot(&HashSet::new()),
+            poll_job: None,
+            last_poll: Instant::now(),
         };
         screen.refresh(manager);
         screen
+    }
+
+    /// Re-gather tmux state on a worker. No-op if one is already in flight.
+    fn spawn_poll(&mut self) {
+        if self.poll_job.is_some() {
+            return;
+        }
+        self.last_poll = Instant::now();
+        let expanded_names = expanded_session_names(&self.sessions, &self.expanded);
+        self.poll_job = Some(Job::spawn("Refreshing", None, move |tx| {
+            let _ = tx.send(JobMsg::Item(gather_snapshot(&expanded_names)));
+            let _ = tx.send(JobMsg::Done);
+        }));
+    }
+
+    /// Swap in a finished snapshot and rebuild, then re-arm the interval.
+    fn poll_results(&mut self, manager: &Manager) {
+        let Some(job) = self.poll_job.as_mut() else {
+            if self.last_poll.elapsed() >= POLL_INTERVAL {
+                self.spawn_poll();
+            }
+            return;
+        };
+        // End the borrow on the job before touching the rest of self.
+        let fresh = job.drain().pop();
+        let finished = job.finished();
+
+        if let Some(snapshot) = fresh {
+            self.snapshot = snapshot;
+            let restore = self.current_row_key();
+            self.refresh_with_restore(manager, restore.as_deref());
+        }
+        if finished {
+            self.poll_job = None;
+            self.last_poll = Instant::now();
+        }
     }
 
     // ------------------------------------------------------------------
@@ -211,8 +418,7 @@ impl SessionListScreen {
         }).collect();
 
         self.sessions = self.sorted_sessions(manager);
-        let all_windows = tmux::list_all_windows();
-        self.rows = self.build_rows(&all_windows, manager);
+        self.rows = self.build_rows(manager);
 
         // Restore cursor position
         if let Some(key) = restore_key {
@@ -245,7 +451,7 @@ impl SessionListScreen {
     // ------------------------------------------------------------------
 
     fn sorted_sessions(&self, manager: &Manager) -> Vec<SessionInfo> {
-        let mut sessions = manager.list_sessions();
+        let mut sessions = manager.list_sessions_with(&self.snapshot.live);
 
         if !self.filter.is_empty() {
             let mut scored: Vec<(SessionInfo, i32)> = Vec::new();
@@ -297,7 +503,7 @@ impl SessionListScreen {
     // Row building
     // ------------------------------------------------------------------
 
-    fn build_rows(&self, all_windows: &HashMap<String, Vec<TmuxWindow>>, manager: &Manager) -> Vec<RowData> {
+    fn build_rows(&self, manager: &Manager) -> Vec<RowData> {
         let all_repo_names: HashSet<String> = self.sessions.iter()
             .filter_map(|s| s.repo_id.and_then(|id| self.repos.get(&id)).map(|r| r.name.clone()))
             .collect();
@@ -314,11 +520,7 @@ impl SessionListScreen {
             let windows_str = session.windows.map(|w| w.to_string()).unwrap_or_else(|| "-".to_string());
             let color = repo_colors.get(repo_name).copied().unwrap_or(theme::TEXT_DIM);
 
-            let row_key = if let Some(id) = session.id {
-                id.to_string()
-            } else {
-                format!("unmanaged:{}", session.name)
-            };
+            let row_key = session_row_key(session);
 
             let expanded = self.expanded.contains(&row_key);
             let can_expand = session.live;
@@ -327,15 +529,8 @@ impl SessionListScreen {
             let mut col_session = Vec::new();
 
             // Status indicator
-            if session.attached {
-                col_session.push(StyledSegment::new("●", Style::default().fg(theme::GREEN)));
-            } else if !session.managed {
-                col_session.push(StyledSegment::dim("◇"));
-            } else if session.live {
-                col_session.push(StyledSegment::new("○", Style::default().fg(theme::BLUE)));
-            } else {
-                col_session.push(StyledSegment::plain(" "));
-            }
+            let rollup = session_agent_rollup(&self.snapshot, &session.name);
+            col_session.push(marker_segment(row_marker(session.live, session.managed, rollup)));
 
             col_session.push(StyledSegment::plain(" "));
 
@@ -400,7 +595,7 @@ impl SessionListScreen {
 
             // Expanded child rows
             if expanded && session.live {
-                let mut tmux_windows = all_windows.get(&session.name).cloned().unwrap_or_default();
+                let tmux_windows = self.snapshot.windows.get(&session.name).cloned().unwrap_or_default();
 
                 // Build worktree lookup
                 let mut wt_by_path: HashMap<String, String> = HashMap::new();
@@ -413,7 +608,7 @@ impl SessionListScreen {
                 }
 
                 let win_count = tmux_windows.len();
-                for (i, win) in tmux_windows.iter_mut().enumerate() {
+                for (i, win) in tmux_windows.iter().enumerate() {
                     let is_last = i == win_count - 1;
                     let prefix = if is_last { "└" } else { "├" };
                     let wt_branch = wt_by_path.get(&win.path).or_else(|| {
@@ -421,21 +616,11 @@ impl SessionListScreen {
                             if win.path.starts_with(path) { Some(branch) } else { None }
                         })
                     });
-                    let is_claude = !win.command.is_empty() && looks_like_claude_command(&win.command);
-
-                    // Auto-rename version-numbered claude windows
-                    if is_claude && looks_like_claude_command(&win.name) {
-                        try_rename_claude_window(&session.name, win);
-                    }
+                    let key = format!("{}:{}", session.name, win.index);
 
                     let mut col_repo_child = Vec::new();
-                    if is_claude {
-                        let pane_text = tmux::capture_pane(
-                            &format!("{}:{}", session.name, win.index),
-                            8,
-                        );
-                        let state = claude_pane::classify_pane(&pane_text);
-                        match state {
+                    if let Some(status) = self.snapshot.pane_states.get(key.as_str()) {
+                        match status.state.as_str() {
                             "working" => {
                                 col_repo_child.push(StyledSegment::new("✦ working…", Style::default().fg(theme::ORANGE)));
                             }
@@ -446,7 +631,10 @@ impl SessionListScreen {
                                 col_repo_child.push(StyledSegment::dim("✦ idle"));
                             }
                             _ => {
-                                col_repo_child.push(StyledSegment::new("✦ claude", Style::default().fg(theme::ORANGE)));
+                                col_repo_child.push(StyledSegment::new(
+                                    &format!("✦ {}", status.agent),
+                                    Style::default().fg(theme::ORANGE),
+                                ));
                             }
                         }
                     } else if !win.command.is_empty() && win.command != "zsh" {
@@ -603,6 +791,9 @@ impl SessionListScreen {
         if !self.expanded.contains(&key) {
             self.expanded.insert(key.clone());
             self.refresh_with_restore(manager, Some(&key));
+            // The poll only captures panes for sessions that were already
+            // expanded, so this one has no claude state yet.
+            self.spawn_poll();
         }
     }
 
@@ -810,36 +1001,14 @@ impl SessionListScreen {
         ScreenAction::None
     }
 
+    /// `n` with the most recently used repo highlighted, for reviewing a
+    /// remote branch or PR in it.
     fn action_review(&mut self, manager: &Manager) -> ScreenAction {
-        let mut repos = manager.get_repos();
-        if repos.is_empty() {
-            self.status_message = Some("No repos configured.".to_string());
-            return ScreenAction::None;
+        let mut screen = super::new_session::NewSessionScreen::new(manager);
+        if let Some(path) = most_recent_repo_path(manager) {
+            screen = screen.with_highlighted_repo(&path);
         }
-        // Sort by most recently active session
-        let sessions = manager.get_sessions();
-        let mut repo_last_active: HashMap<i64, String> = HashMap::new();
-        for s in &sessions {
-            if let Some(ref ts) = s.last_selected_at {
-                let id = s.repo_id;
-                if !repo_last_active.contains_key(&id) || ts > repo_last_active.get(&id).unwrap() {
-                    repo_last_active.insert(id, ts.clone());
-                }
-            }
-        }
-        repos.sort_by(|a, b| {
-            let a_ts = a.id.and_then(|id| repo_last_active.get(&id));
-            let b_ts = b.id.and_then(|id| repo_last_active.get(&id));
-            b_ts.cmp(&a_ts)
-        });
-
-        self.inline_mode = InlineMode::Review {
-            input: String::new(),
-            cursor: 0,
-            repo_index: 0,
-            repos,
-        };
-        ScreenAction::None
+        ScreenAction::Push(Box::new(screen))
     }
 
     fn action_delete(&mut self, _manager: &Manager) -> ScreenAction {
@@ -892,7 +1061,7 @@ impl SessionListScreen {
         }
     }
 
-    fn action_action_menu(&mut self, _manager: &Manager) -> ScreenAction {
+    fn action_action_menu(&mut self, manager: &Manager) -> ScreenAction {
         let key = match self.current_row_key() {
             Some(k) => k,
             None => return ScreenAction::None,
@@ -914,7 +1083,7 @@ impl SessionListScreen {
             // "rename" removed — use `r` directly
             items.push(("branch".to_string(), "Change branch".to_string()));
             if session.live {
-                items.push(("claude".to_string(), "Launch claude".to_string()));
+                items.push(("agent".to_string(), format!("Launch {}", manager.agent_for_name(&session.name))));
             }
         } else if session.live {
             items.push(("adopt".to_string(), "Adopt session".to_string()));
@@ -932,33 +1101,24 @@ impl SessionListScreen {
         ScreenAction::None
     }
 
-    fn action_history(&self, manager: &Manager) -> ScreenAction {
-        let session = self.current_session();
-        let mut scope_paths = None;
-        let mut scope_label = None;
-
-        if let Some(s) = session {
-            if s.managed {
-                if let Some(repo_id) = s.repo_id {
-                    if let Some(repo) = self.repos.get(&repo_id) {
-                        let mut paths = vec![repo.path.clone()];
-                        if let Some(id) = s.id {
-                            for wt in manager.get_worktrees_for_session(id) {
-                                paths.push(wt.path.clone());
-                            }
-                            // Include worktrees root for this repo
-                            let wt_root = manager.worktrees_dir().join(&repo.name);
-                            paths.push(wt_root.to_string_lossy().to_string());
-                        }
-                        scope_paths = Some(paths);
-                        scope_label = Some(s.name.clone());
-                    }
-                }
+    /// Browse past conversations with the agent's own resume picker (`-c`'s
+    /// interactive sibling, `-r`), opened in a fresh window of the focused live
+    /// session so the picker is scoped to that session's working directory.
+    fn action_history(&mut self, manager: &Manager) -> ScreenAction {
+        let session = match self.current_session() {
+            Some(s) if s.live => s.clone(),
+            _ => {
+                self.status_message = Some("Select a live session to browse its history.".to_string());
+                return ScreenAction::None;
+            }
+        };
+        match open_agent_window(manager, &session.name, "resume", &["-r"]) {
+            Ok(()) => ScreenAction::Switch(SwitchAction::Session { target: session.name }),
+            Err(e) => {
+                self.status_message = Some(format!("Error: {}", e));
+                ScreenAction::None
             }
         }
-
-        let screen = super::history::HistoryScreen::new(manager, scope_paths, scope_label);
-        ScreenAction::Push(Box::new(screen))
     }
 
     fn action_cleanup(&self, manager: &Manager) -> ScreenAction {
@@ -1009,9 +1169,10 @@ impl SessionListScreen {
                     ScreenAction::None
                 }
             }
-            "claude" if session.live => {
-                if let Ok(window_id) = tmux::new_window(&session.name, "claude", None) {
-                    tmux::send_keys(&window_id, &["claude", "Enter"]);
+            "agent" if session.live => {
+                if let Err(e) = open_agent_window(manager, &session.name, crate::manager::AGENT_WINDOW, &[]) {
+                    self.status_message = Some(format!("Error: {}", e));
+                    return ScreenAction::None;
                 }
                 if session.managed {
                     if let Some(id) = session.id {
@@ -1032,27 +1193,6 @@ impl SessionListScreen {
             }
             _ => ScreenAction::None,
         }
-    }
-
-    fn render_footer<'a>(&self) -> Paragraph<'a> {
-        super::rename::render_footer_bindings(&[
-            ("q", "Quit"),
-            ("/", "Filter"),
-            ("enter", "Switch"),
-            ("h/l", "Collapse/Expand"),
-            ("n", "New"),
-            ("t", "Tab"),
-            ("T", "Plain tab"),
-            ("r", "Rename"),
-            ("R", "Review"),
-            ("d", "Delete"),
-            ("H", "History"),
-            (".", "Actions"),
-            ("c", "Cleanup"),
-            ("A", "Adopt"),
-            ("S", "Settings"),
-            ("?", "Help"),
-        ])
     }
 
     fn handle_rename_key(&mut self, code: KeyCode, modifiers: crossterm::event::KeyModifiers, manager: &mut Manager) -> ScreenAction {
@@ -1167,59 +1307,6 @@ impl SessionListScreen {
         self.refresh(manager);
     }
 
-    fn handle_review_key(&mut self, code: KeyCode, modifiers: crossterm::event::KeyModifiers, manager: &mut Manager) -> ScreenAction {
-        match code {
-            KeyCode::Tab => {
-                if let InlineMode::Review { repo_index, repos, .. } = &mut self.inline_mode {
-                    if repos.len() > 1 {
-                        *repo_index = (*repo_index + 1) % repos.len();
-                    }
-                }
-                ScreenAction::None
-            }
-            KeyCode::Enter => {
-                let (input, repo) = match &self.inline_mode {
-                    InlineMode::Review { input, repo_index, repos, .. } => {
-                        (input.trim().to_string(), repos.get(*repo_index).cloned())
-                    }
-                    _ => return ScreenAction::None,
-                };
-                let repo = match repo {
-                    Some(r) => r,
-                    None => return ScreenAction::None,
-                };
-                if input.is_empty() {
-                    self.status_message = Some("Please enter a PR number or branch name.".to_string());
-                    return ScreenAction::None;
-                }
-                self.inline_mode = InlineMode::None;
-
-                match manager.checkout_and_review(&repo.path, &input) {
-                    Ok((session, _worktree_path)) => {
-                        ScreenAction::Switch(SwitchAction::Session {
-                            target: session.name,
-                        })
-                    }
-                    Err(e) => {
-                        self.status_message = Some(format!("Error: {}", e));
-                        ScreenAction::None
-                    }
-                }
-            }
-            KeyCode::Esc => {
-                self.inline_mode = InlineMode::None;
-                ScreenAction::None
-            }
-            _ => {
-                use super::rename::input_handle_key;
-                if let InlineMode::Review { input, cursor, .. } = &mut self.inline_mode {
-                    input_handle_key(input, cursor, code, modifiers);
-                }
-                ScreenAction::None
-            }
-        }
-    }
-
     fn handle_new_tab_key(&mut self, code: KeyCode, modifiers: crossterm::event::KeyModifiers, manager: &mut Manager) -> ScreenAction {
         match code {
             KeyCode::Enter => {
@@ -1230,17 +1317,16 @@ impl SessionListScreen {
                     _ => return ScreenAction::None,
                 };
                 if plain {
-                    let window_name = if input.is_empty() { "claude".to_string() } else { input.clone() };
-                    let cwd = tmux::session_active_pane_path(&session_name);
-                    self.inline_mode = InlineMode::None;
-                    let window_id = match tmux::new_window(&session_name, &window_name, cwd.as_deref()) {
-                        Ok(id) => id,
-                        Err(e) => {
-                            self.status_message = Some(format!("Error: {}", e));
-                            return ScreenAction::None;
-                        }
+                    let window_name = if input.is_empty() {
+                        crate::manager::AGENT_WINDOW.to_string()
+                    } else {
+                        input.clone()
                     };
-                    tmux::send_keys(&window_id, &["claude", "Enter"]);
+                    self.inline_mode = InlineMode::None;
+                    if let Err(e) = open_agent_window(manager, &session_name, &window_name, &[]) {
+                        self.status_message = Some(format!("Error: {}", e));
+                        return ScreenAction::None;
+                    }
                     return ScreenAction::Switch(SwitchAction::Session { target: session_name });
                 }
                 if input.is_empty() {
@@ -1259,7 +1345,7 @@ impl SessionListScreen {
                     Ok(_) => {
                         tmux::send_keys(
                             &format!("{}:{}", session_name, input),
-                            &["claude", "Enter"],
+                            &[&manager.agent_for_name(&session_name), "Enter"],
                         );
                         ScreenAction::Switch(SwitchAction::Session {
                             target: session_name,
@@ -1323,27 +1409,64 @@ impl SessionListScreen {
     }
 }
 
+/// Rows a status message needs when wrapped to `width`, capped so a runaway
+/// message can't push the table off screen.
+/// Path of the repo whose session was selected most recently.
+fn most_recent_repo_path(manager: &Manager) -> Option<String> {
+    let latest = manager
+        .get_sessions()
+        .into_iter()
+        .filter_map(|s| s.last_selected_at.map(|ts| (ts, s.repo_id)))
+        .max()?;
+    manager.get_repos().into_iter().find(|r| r.id == Some(latest.1)).map(|r| r.path)
+}
+
+fn wrapped_height(msg: &str, width: u16) -> u16 {
+    let width = width.max(1) as usize;
+    (msg.chars().count().div_ceil(width) as u16).clamp(1, 6)
+}
+
 impl ScreenBehavior for SessionListScreen {
+    fn tick(&mut self, manager: &mut Manager) -> ScreenAction {
+        self.poll_results(manager);
+        // Run deferred slow work the frame after the user confirmed it. Draw
+        // happens before tick in the main loop, so the "Working…" overlay is
+        // already on-screen by the time we block here.
+        if matches!(self.inline_mode, InlineMode::Working { .. }) {
+            self.run_pending_work(manager);
+        }
+        ScreenAction::None
+    }
+
     fn render(&self, f: &mut Frame, area: Rect, _manager: &Manager) {
-        // Layout: optional filter at top, table in middle, footer at bottom
+        // Layout: status key, optional filter, table, optional status, footer
         let has_filter = self.filter_active || !self.filter.is_empty();
         let filter_height = if has_filter { 1 } else { 0 };
 
         let status_height = match &self.inline_mode {
-            InlineMode::None => if self.status_message.is_some() { 1 } else { 0 },
+            InlineMode::None => match &self.status_message {
+                Some(msg) => wrapped_height(msg, area.width),
+                None => 0,
+            },
             InlineMode::Working { .. } => 0,
             _ => 1,
         };
 
+        let footer_lines = super::rename::footer_lines(&FOOTER_BINDINGS, area.width);
+        let footer_height = footer_lines.len() as u16;
+
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
+                Constraint::Length(1),
                 Constraint::Length(filter_height),
                 Constraint::Min(0),
                 Constraint::Length(status_height),
-                Constraint::Length(1),
+                Constraint::Length(footer_height),
             ])
             .split(area);
+
+        f.render_widget(status_legend(), chunks[0]);
 
         // Filter bar
         if has_filter {
@@ -1354,7 +1477,7 @@ impl ScreenBehavior for SessionListScreen {
                 Style::default().fg(theme::TEXT_DIM).bg(theme::HEADER_BG)
             };
             let filter_widget = Paragraph::new(filter_text).style(filter_style);
-            f.render_widget(filter_widget, chunks[0]);
+            f.render_widget(filter_widget, chunks[1]);
         }
 
         // Build table rows
@@ -1387,21 +1510,22 @@ impl ScreenBehavior for SessionListScreen {
             .block(Block::default().style(theme::style_default()));
 
         let mut state = self.table_state.clone();
-        f.render_stateful_widget(table, chunks[1], &mut state);
+        f.render_stateful_widget(table, chunks[2], &mut state);
 
         // Status line
         match &self.inline_mode {
             InlineMode::None => {
                 if let Some(ref msg) = self.status_message {
                     let status = Paragraph::new(msg.as_str())
-                        .style(Style::default().fg(theme::TEXT_DIM).bg(theme::BG));
-                    f.render_widget(status, chunks[2]);
+                        .style(Style::default().fg(theme::TEXT_DIM).bg(theme::BG))
+                        .wrap(Wrap { trim: false });
+                    f.render_widget(status, chunks[3]);
                 }
             }
             InlineMode::Confirm { message, .. } => {
                 let status = Paragraph::new(message.as_str())
                     .style(Style::default().fg(theme::YELLOW).bg(theme::BG));
-                f.render_widget(status, chunks[2]);
+                f.render_widget(status, chunks[3]);
             }
             InlineMode::Working { .. } => {
                 // Overlay is rendered at the end of this method.
@@ -1410,12 +1534,12 @@ impl ScreenBehavior for SessionListScreen {
                 // Show input hint in status line
                 let hint = Paragraph::new("[enter] confirm  [esc] cancel")
                     .style(Style::default().fg(theme::TEXT_DIM).bg(theme::BG));
-                f.render_widget(hint, chunks[2]);
+                f.render_widget(hint, chunks[3]);
 
                 // Overlay input on the current row's Session column
                 // The session column has a prefix: "● ▸ " (status + expand = 4 chars)
                 // We overlay the entire session column to cover the old text including "(N)" count
-                let table_area = chunks[1];
+                let table_area = chunks[2];
                 let selected = self.table_state.selected().unwrap_or(0);
                 let scroll_offset = self.table_state.offset();
                 let visible_row = selected - scroll_offset;
@@ -1473,30 +1597,6 @@ impl ScreenBehavior for SessionListScreen {
                     f.render_widget(input_widget, input_area);
                 }
             }
-            InlineMode::Review { ref input, cursor: cursor_pos, repo_index, ref repos } => {
-                let repo_name = repos.get(*repo_index).map(|r| r.name.as_str()).unwrap_or("?");
-                let prefix = format!("Review ({}): ", repo_name);
-                let suffix = if repos.len() > 1 { "  [tab] cycle repo  [esc] cancel" } else { "  [esc] cancel" };
-
-                let before = &input[..*cursor_pos];
-                let cursor_char_len = input[*cursor_pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
-                let cursor_display = if *cursor_pos < input.len() {
-                    input[*cursor_pos..*cursor_pos + cursor_char_len].to_string()
-                } else {
-                    " ".to_string()
-                };
-                let after = &input[(*cursor_pos + cursor_char_len).min(input.len())..];
-
-                let spans = vec![
-                    Span::styled(&prefix, Style::default().fg(theme::ACCENT)),
-                    Span::styled(before.to_string(), Style::default().fg(theme::TEXT)),
-                    Span::styled(cursor_display, Style::default().fg(theme::BG).bg(theme::ACCENT)),
-                    Span::styled(after.to_string(), Style::default().fg(theme::TEXT)),
-                    Span::styled(suffix, Style::default().fg(theme::TEXT_DIM)),
-                ];
-                let status = Paragraph::new(Line::from(spans)).style(Style::default().bg(theme::BG));
-                f.render_widget(status, chunks[2]);
-            }
             InlineMode::NewTab { ref input, cursor: cursor_pos, ref session_name, plain, .. } => {
                 let prefix = if *plain {
                     format!("Plain tab in '{}' (name, default 'claude'): ", session_name)
@@ -1522,16 +1622,16 @@ impl ScreenBehavior for SessionListScreen {
                     Span::styled(suffix, Style::default().fg(theme::TEXT_DIM)),
                 ];
                 let status = Paragraph::new(Line::from(spans)).style(Style::default().bg(theme::BG));
-                f.render_widget(status, chunks[2]);
+                f.render_widget(status, chunks[3]);
             }
             InlineMode::ActionMenu { ref items, cursor: menu_cursor } => {
                 // Draw hint in status line
                 let hint = Paragraph::new("[j/k] navigate  [enter] select  [esc] cancel")
                     .style(Style::default().fg(theme::TEXT_DIM).bg(theme::BG));
-                f.render_widget(hint, chunks[2]);
+                f.render_widget(hint, chunks[3]);
 
                 // Calculate dropdown position anchored to cursor row
-                let table_area = chunks[1];
+                let table_area = chunks[2];
                 let selected = self.table_state.selected().unwrap_or(0);
                 let scroll_offset = self.table_state.offset();
                 let visible_row = selected - scroll_offset;
@@ -1582,8 +1682,7 @@ impl ScreenBehavior for SessionListScreen {
         }
 
         // Footer
-        let footer = self.render_footer();
-        f.render_widget(footer, chunks[3]);
+        f.render_widget(Paragraph::new(footer_lines).style(theme::style_footer()), chunks[4]);
 
         if let InlineMode::Working { action } = &self.inline_mode {
             let label = match action {
@@ -1634,7 +1733,6 @@ impl ScreenBehavior for SessionListScreen {
             // runs the action and clears Working back to None.
             InlineMode::Working { .. } => return ScreenAction::None,
             InlineMode::Rename { .. } => return self.handle_rename_key(*code, *modifiers, manager),
-            InlineMode::Review { .. } => return self.handle_review_key(*code, *modifiers, manager),
             InlineMode::NewTab { .. } => return self.handle_new_tab_key(*code, *modifiers, manager),
             InlineMode::ActionMenu { .. } => return self.handle_action_menu_key(*code, manager),
         }
@@ -1702,17 +1800,190 @@ impl ScreenBehavior for SessionListScreen {
         ScreenAction::None
     }
 
-    fn tick(&mut self, manager: &mut Manager) -> ScreenAction {
-        // Run deferred slow work the frame after the user confirmed it. Draw
-        // happens before tick in the main loop, so the "Working…" overlay is
-        // already on-screen by the time we block here.
-        if matches!(self.inline_mode, InlineMode::Working { .. }) {
-            self.run_pending_work(manager);
+    fn on_resume(&mut self, manager: &mut Manager) {
+        // Coming back from another screen, tmux state may have moved under us —
+        // rebuild from what we have now, and re-poll immediately rather than
+        // waiting out the interval.
+        self.refresh(manager);
+        self.spawn_poll();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrapped_height_fits_the_message_within_bounds() {
+        for (len, width) in [(0usize, 80u16), (1, 80), (80, 80), (81, 80), (10_000, 80), (5, 0)] {
+            let msg = "x".repeat(len);
+            let h = wrapped_height(&msg, width);
+            assert!((1..=6).contains(&h));
+            if len > 0 && len <= 6 * width.max(1) as usize {
+                assert!(h as usize * width.max(1) as usize >= len);
+            }
         }
-        ScreenAction::None
     }
 
-    fn on_resume(&mut self, manager: &mut Manager) {
-        self.refresh(manager);
+    fn session(id: Option<i64>, name: &str) -> SessionInfo {
+        SessionInfo {
+            id,
+            name: name.to_string(),
+            repo_id: None,
+            base_branch: None,
+            created_at: None,
+            last_selected_at: None,
+            windows: Some(1),
+            attached: false,
+            live: true,
+            managed: id.is_some(),
+        }
+    }
+
+    #[test]
+    fn expanded_unmanaged_session_resolves_to_its_tmux_name() {
+        let sessions = vec![session(None, "scratch")];
+        // What handle_expand stores for an unmanaged row.
+        let keys: HashSet<String> = ["unmanaged:scratch".to_string()].into_iter().collect();
+
+        let names = expanded_session_names(&sessions, &keys);
+
+        // Passing the row key straight through would yield "unmanaged:scratch",
+        // which matches no tmux session, so no panes would ever be captured.
+        assert_eq!(names, ["scratch".to_string()].into_iter().collect());
+    }
+
+    #[test]
+    fn expanded_managed_session_resolves_to_its_tmux_name() {
+        let sessions = vec![session(Some(7), "feature-work")];
+        let keys: HashSet<String> = ["7".to_string()].into_iter().collect();
+
+        let names = expanded_session_names(&sessions, &keys);
+
+        assert_eq!(names, ["feature-work".to_string()].into_iter().collect());
+    }
+
+    #[test]
+    fn collapsed_sessions_are_not_polled_for_panes() {
+        let sessions = vec![session(Some(1), "a"), session(None, "b")];
+
+        assert!(expanded_session_names(&sessions, &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn row_key_matches_what_the_poll_looks_up() {
+        // build_rows and the poll must agree; this is the contract between them.
+        for s in [session(Some(3), "managed"), session(None, "loose")] {
+            let keys: HashSet<String> = [session_row_key(&s)].into_iter().collect();
+            let names = expanded_session_names(std::slice::from_ref(&s), &keys);
+            assert_eq!(names, [s.name.clone()].into_iter().collect());
+        }
+    }
+
+    fn snapshot_with(states: &[(&str, i64, &str)]) -> TmuxSnapshot {
+        let mut snap = TmuxSnapshot::default();
+        for (session, index, state) in states {
+            snap.windows.entry(session.to_string()).or_default().push(TmuxWindow {
+                index: *index,
+                name: String::new(),
+                path: String::new(),
+                command: String::new(),
+                pane_id: format!("%{}", index),
+            });
+            snap.pane_states.insert(
+                format!("{}:{}", session, index),
+                PaneStatus { agent: "claude".into(), pid: 1, state: state.to_string(), title: None, turn: None },
+            );
+        }
+        snap
+    }
+
+    #[test]
+    fn rollup_takes_the_most_urgent_agent_state_in_the_session() {
+        for (states, expected) in [
+            (vec!["idle", "idle"], AgentRollup::Idle),
+            (vec!["idle", "working"], AgentRollup::Working),
+            (vec!["working", "prompting", "idle"], AgentRollup::NeedsInput),
+        ] {
+            let rows: Vec<(&str, i64, &str)> =
+                states.iter().enumerate().map(|(i, st)| ("s", i as i64, *st)).collect();
+            assert_eq!(session_agent_rollup(&snapshot_with(&rows), "s"), Some(expected));
+        }
+    }
+
+    #[test]
+    fn rollup_ignores_other_sessions_unknown_states_and_agentless_sessions() {
+        let snap = snapshot_with(&[("other", 0, "prompting"), ("s", 0, "mystery")]);
+        assert_eq!(session_agent_rollup(&snap, "s"), None);
+        assert_eq!(session_agent_rollup(&snap, "absent"), None);
+    }
+
+    #[test]
+    fn agent_status_outranks_unmanaged_and_not_live_markers() {
+        let glyph = |live, managed, r| row_marker(live, managed, r).0;
+        assert_eq!(glyph(true, false, Some(AgentRollup::NeedsInput)), "!");
+        assert_eq!(glyph(true, true, Some(AgentRollup::Working)), "◆");
+        assert_eq!(glyph(true, true, Some(AgentRollup::Idle)), "●");
+        assert_eq!(glyph(true, true, None), "○");
+        assert_eq!(glyph(true, false, None), "◇");
+        assert_eq!(glyph(false, true, Some(AgentRollup::Working)), " ");
+    }
+
+    #[test]
+    fn every_status_has_a_distinct_glyph() {
+        let glyphs: HashSet<&str> = [
+            row_marker(true, true, Some(AgentRollup::NeedsInput)).0,
+            row_marker(true, true, Some(AgentRollup::Working)).0,
+            row_marker(true, true, Some(AgentRollup::Idle)).0,
+            row_marker(true, true, None).0,
+            row_marker(true, false, None).0,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(glyphs.len(), 5);
+    }
+
+    fn manager_with_sessions(selected: &[(&str, Option<&str>)]) -> Manager {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init_schema(&conn);
+        for (repo, ts) in selected {
+            let r = crate::db::add_repo(&conn, &Repo {
+                id: None,
+                path: format!("/dev/{repo}"),
+                name: repo.to_string(),
+                default_branch: "main".into(),
+            });
+            let s = crate::db::add_session(&conn, &crate::models::Session {
+                id: None,
+                name: repo.to_string(),
+                repo_id: r.id.unwrap(),
+                base_branch: "main".into(),
+                created_at: "2026-01-01T00:00:00".into(),
+                last_selected_at: None,
+                agent: None,
+            });
+            conn.execute(
+                "UPDATE sessions SET last_selected_at = ?1 WHERE id = ?2",
+                rusqlite::params![ts, s.id.unwrap()],
+            )
+            .unwrap();
+        }
+        Manager::new(conn)
+    }
+
+    #[test]
+    fn review_shortcut_targets_the_repo_with_the_latest_selected_session() {
+        let manager = manager_with_sessions(&[
+            ("old", Some("2026-01-01T00:00:00")),
+            ("recent", Some("2026-03-01T00:00:00")),
+            ("never", None),
+        ]);
+        assert_eq!(most_recent_repo_path(&manager).as_deref(), Some("/dev/recent"));
+    }
+
+    #[test]
+    fn review_shortcut_has_no_target_when_no_session_was_ever_selected() {
+        let manager = manager_with_sessions(&[("never", None)]);
+        assert_eq!(most_recent_repo_path(&manager), None);
     }
 }
